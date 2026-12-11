@@ -162,7 +162,9 @@ self-signed `localhost` certificate. The client CA must contain valid PEM
 certificates. TLS requires a verified client certificate, and the metrics
 handler allows only a certificate whose subject CN matches the configured
 value. Scrapes in this mode do not perform API-server authentication or
-authorization. The serving certificate is reloaded when its files change.
-Mount only the client CA in the approver, not the scraper's private key.
+authorization. The serving certificate is reloaded when its files change,
+but the client CA is read only at startup; restart the approver after rotating
+the client CA. Mount only the client CA in the approver, not the scraper's
+private key.
 Enable these flags in HyperShift only after the release-payload machine
 approver image supports them.
