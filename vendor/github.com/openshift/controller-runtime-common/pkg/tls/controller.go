@@ -21,23 +21,28 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/go-logr/logr"
 	configv1 "github.com/openshift/api/config/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/utils/ptr"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
+// securityProfileWatcherName identifies the watcher in the logs.
+const securityProfileWatcherName = "tlssecurityprofilewatcher"
+
 // SecurityProfileWatcher watches the APIServer object for TLS profile changes
-// and triggers a graceful shutdown when the profile changes.
+// and invokes the configured callbacks when the profile changes.
+//
+// The watcher is an event handler on the APIServer informer of the manager's cache,
+// so it does not depend on leader election.
+// A panic in a callback is recovered and logged, it does not crash the process.
 type SecurityProfileWatcher struct {
+	// Client is not used by the watcher, the APIServer object is read from the manager's cache.
+	//
+	// Deprecated: the field is kept only for backwards compatibility and will be removed.
 	client.Client
 
 	// InitialTLSProfileSpec is the TLS profile spec that was configured when the operator started.
@@ -47,8 +52,12 @@ type SecurityProfileWatcher struct {
 	InitialTLSAdherencePolicy configv1.TLSAdherencePolicy
 
 	// OnProfileChange is a function that will be called when the TLS profile changes.
-	// It receives the reconcile context, old and new TLS profile specs.
+	// It receives a context, old and new TLS profile specs.
+	// The context carries the watcher logger and is never cancelled.
 	// This allows the caller to make decisions based on the actual profile changes.
+	//
+	// If the callback panics, the new profile is not persisted,
+	// so the callback is invoked again on the next APIServer event.
 	//
 	// The most common use case for this callback is
 	// to trigger a graceful shutdown of the operator
@@ -73,68 +82,68 @@ type SecurityProfileWatcher struct {
 	OnProfileChange func(ctx context.Context, oldTLSProfileSpec, newTLSProfileSpec configv1.TLSProfileSpec)
 
 	// OnAdherencePolicyChange is a function that will be called when the TLS adherence policy changes.
+	// It receives the same context as OnProfileChange and is treated the same way if it panics.
 	OnAdherencePolicyChange func(ctx context.Context, oldTLSAdherencePolicy, newTLSAdherencePolicy configv1.TLSAdherencePolicy)
 }
 
-// SetupWithManager sets up the controller with the Manager.
+// SetupWithManager registers the watcher as an event handler
+// on the APIServer informer of the Manager's cache.
 func (r *SecurityProfileWatcher) SetupWithManager(mgr ctrl.Manager) error {
-	if err := ctrl.NewControllerManagedBy(mgr).
-		Named("tlssecurityprofilewatcher").
-		WithOptions(controller.Options{NeedLeaderElection: ptr.To(false)}).
-		For(&configv1.APIServer{}, builder.WithPredicates(
-			predicate.Funcs{
-				// Only watch the "cluster" APIServer object.
-				CreateFunc: func(e event.CreateEvent) bool {
-					return e.Object.GetName() == APIServerName
-				},
-				UpdateFunc: func(e event.UpdateEvent) bool {
-					return e.ObjectNew.GetName() == APIServerName
-				},
-				DeleteFunc: func(e event.DeleteEvent) bool {
-					return e.Object.GetName() == APIServerName
-				},
-				GenericFunc: func(e event.GenericEvent) bool {
-					return e.Object.GetName() == APIServerName
-				},
-			},
-		)).
-		// Override the default log constructor as it makes the logs very chatty.
-		WithLogConstructor(func(_ *reconcile.Request) logr.Logger {
-			return mgr.GetLogger().WithValues(
-				"controller", "tlssecurityprofilewatcher",
-			)
-		}).
-		Complete(r); err != nil {
-		return fmt.Errorf("could not set up controller for TLS security profile watcher: %w", err)
+	// The handler is not bound to the manager lifecycle, so there is no context to pass on.
+	// Getting the informer does not wait for the cache sync, so the context is not used there either.
+	ctx := log.IntoContext(context.Background(), mgr.GetLogger().WithValues("controller", securityProfileWatcherName))
+
+	informer, err := mgr.GetCache().GetInformer(ctx, &configv1.APIServer{}, cache.BlockUntilSynced(false))
+	if err != nil {
+		return fmt.Errorf("failed to get APIServer informer: %w", err)
+	}
+
+	// Only watch the "cluster" APIServer object.
+	onEvent := func(obj any) {
+		if apiServer, ok := obj.(*configv1.APIServer); ok && apiServer.GetName() == APIServerName {
+			r.handle(ctx, apiServer)
+		}
+	}
+
+	if _, err := informer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		// The initial list is delivered as add events. They are needed to detect
+		// a change made between the operator reading the profile and the watcher starting.
+		AddFunc: onEvent,
+		UpdateFunc: func(_, newObj any) {
+			onEvent(newObj)
+		},
+		// Nothing to do on delete, the last observed configuration stays in effect.
+	}); err != nil {
+		return fmt.Errorf("failed to add APIServer event handler: %w", err)
 	}
 
 	return nil
 }
 
-// Reconcile watches for changes to the APIServer TLS profile and triggers a shutdown
-// when the profile changes from the initial configuration.
-func (r *SecurityProfileWatcher) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx, "name", req.Name)
-
-	logger.V(1).Info("Reconciling APIServer TLS profile")
-	defer logger.V(1).Info("Finished reconciling APIServer TLS profile")
-
-	// Fetch the APIServer object.
-	apiServer := &configv1.APIServer{}
-	if err := r.Get(ctx, req.NamespacedName, apiServer); err != nil {
-		if apierrors.IsNotFound(err) {
-			// If the APIServer object is not found, we don't need to do anything.
-			// This could happen if the object was deleted.
-			return ctrl.Result{}, nil
+// handle compares the TLS configuration of the given APIServer object with the last
+// observed one and invokes the callbacks for what has changed.
+//
+// The informer delivers events to a handler one at a time, so no locking is needed.
+func (r *SecurityProfileWatcher) handle(ctx context.Context, apiServer *configv1.APIServer) {
+	// The informer would crash the process on a panic in an event handler.
+	// Recover from it in the same way the controller-runtime does for reconcilers.
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			for _, fn := range utilruntime.PanicHandlers {
+				fn(ctx, recovered)
+			}
 		}
+	}()
 
-		return ctrl.Result{}, fmt.Errorf("failed to get APIServer %s: %w", req.NamespacedName.String(), err)
-	}
+	logger := log.FromContext(ctx, "name", apiServer.GetName())
 
 	// Get the current TLS profile spec.
 	currentTLSProfileSpec, err := GetTLSProfileSpec(apiServer.Spec.TLSSecurityProfile)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to get TLS profile from APIServer %s: %w", req.NamespacedName.String(), err)
+		// The error depends only on the object content, so there is no point in retrying.
+		// The next change of the object triggers a new event.
+		logger.Error(err, "Failed to get TLS profile from APIServer")
+		return
 	}
 
 	// Compare the current TLS profile spec with the initial one.
@@ -158,7 +167,4 @@ func (r *SecurityProfileWatcher) Reconcile(ctx context.Context, req ctrl.Request
 		// Persist the new adherence policy for future change detection.
 		r.InitialTLSAdherencePolicy = apiServer.Spec.TLSAdherence
 	}
-
-	// No need to requeue, as the callback will handle further actions.
-	return ctrl.Result{}, nil
 }
