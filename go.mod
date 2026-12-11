@@ -127,3 +127,5 @@ require (
 	sigs.k8s.io/kube-storage-version-migrator v0.0.6-0.20230721195810-5c8923c5ff96 // indirect
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
+
+replace github.com/openshift/controller-runtime-common => github.com/pedjak/controller-runtime-common v0.0.0-20261204144837-552c6c9394e7

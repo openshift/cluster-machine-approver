@@ -130,7 +130,10 @@ func resolveClusterTLSConfig(ctx context.Context, restConfig *rest.Config) (TLSC
 	// If the cluster-wide TLS adherence policy is set to honor the cluster-wide TLS profile,
 	// use the cluster-wide TLS profile-based configuration.
 	if libgocrypto.ShouldHonorClusterTLSProfile(tlsAdherencePolicy) {
-		profileTLSConfig, unsupported := utiltls.NewTLSConfigFromProfile(tlsProfileSpec)
+		profileTLSConfig, unsupported, err := utiltls.NewTLSConfigFromProfile(tlsProfileSpec)
+		if err != nil {
+			return TLSConfigResult{}, fmt.Errorf("unable to create TLS config from cluster TLS profile: %w", err)
+		}
 		if len(unsupported) > 0 {
 			klog.Infof("TLS configuration contains unsupported ciphers/groups that will be ignored: %v", unsupported)
 		}
@@ -140,7 +143,10 @@ func resolveClusterTLSConfig(ctx context.Context, restConfig *rest.Config) (TLSC
 	} else {
 		// If the cluster-wide TLS adherence policy is not set to honor the cluster-wide TLS profile,
 		// use the default TLS profile-based configuration.
-		defaultTLSConfig, unsupported := utiltls.NewTLSConfigFromProfile(*configv1.TLSProfiles[libgocrypto.DefaultTLSProfileType])
+		defaultTLSConfig, unsupported, err := utiltls.NewTLSConfigFromProfile(*configv1.TLSProfiles[libgocrypto.DefaultTLSProfileType])
+		if err != nil {
+			return TLSConfigResult{}, fmt.Errorf("unable to create TLS config from default TLS profile: %w", err)
+		}
 		if len(unsupported) > 0 {
 			klog.Infof("TLS configuration contains unsupported ciphers/groups that will be ignored: %v", unsupported)
 		}
